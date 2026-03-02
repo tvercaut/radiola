@@ -6,6 +6,7 @@
 //
 
 import AudioToolbox
+import AVFoundation
 import FFAudio
 import Foundation
 
@@ -28,8 +29,7 @@ extension FFPlayer {
         case alocError_AudioQueueBuffer
         case noStreamFoundError
         case noCodecFoundError
-        case audioQueueStartError
-        case audioQueueStopError
+        case audioEngineStartError
         case setVolumeError
         case setDeviceError
         case timeoutError
@@ -249,14 +249,18 @@ fileprivate class Backend {
     var outSampleRate: Int32 = 0
     var outChannels: Int32 = 0
 
-    var audioQueue: AudioQueueRef?
+    var audioEngine: AVAudioEngine?
+    var audioPlayer: AVAudioPlayerNode?
+    var outputFormat: AVAudioFormat?
     let outFmt: AVSampleFormat = AV_SAMPLE_FMT_FLT
 
     var frame: UnsafeMutablePointer<AVFrame>!
     var packet: UnsafeMutablePointer<AVPacket>!
 
     var pcmBuffer = [UInt8]()
-    private var audioQueueBuffers = [AudioQueueBufferRef?](repeating: nil, count: NUM_AUDIO_BUFFERS)
+    private var playbackThread: Thread?
+    private let playbackQueueLock = NSLock()
+    private var scheduledBufferCount = 0
 
     var prevNowPlaying = ""
 
@@ -310,8 +314,8 @@ fileprivate class Backend {
                 try load(url: url)
             }
 
+            try startAudioEngine(deviceUID: deviceUID)
             setVolume(volume)
-            try startAudioQueue(deviceUID: deviceUID)
 
             setState(.playing)
         } catch {
@@ -324,15 +328,26 @@ fileprivate class Backend {
      * ****************************************/
     func stop() {
         shouldInterrupt.value = true
-
-        if let audioQueue = audioQueue {
-            AudioQueueStop(audioQueue, true)
-            AudioQueueDispose(audioQueue, true)
-            self.audioQueue = nil
-        }
+        resetQueuedBuffers()
 
         while let thread = ffmpegThread, thread.isExecuting {
             Thread.sleep(forTimeInterval: 0.01)
+        }
+        ffmpegThread = nil
+
+        while let thread = playbackThread, thread.isExecuting {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        playbackThread = nil
+
+        if let player = audioPlayer {
+            player.stop()
+            audioPlayer = nil
+        }
+
+        if let engine = audioEngine {
+            engine.stop()
+            audioEngine = nil
         }
 
         if swrContext != nil {
@@ -351,6 +366,7 @@ fileprivate class Backend {
         }
 
         av_channel_layout_uninit(&outLayout)
+        outputFormat = nil
 
         prevNowPlaying = ""
 
@@ -440,7 +456,7 @@ fileprivate class Backend {
 
         // Define output format ................
         outSampleRate = codecContext.pointee.sample_rate
-        outChannels = min(2, codecContext.pointee.ch_layout.nb_channels)
+        outChannels = max(1, min(2, codecContext.pointee.ch_layout.nb_channels))
 
         withUnsafeMutablePointer(to: &outLayout) { outLayoutPtr in
             av_channel_layout_default(outLayoutPtr, outChannels)
@@ -461,35 +477,15 @@ fileprivate class Backend {
             throw NSError(ffCode: err, message: invalidURLErrorDescription, debug: "Error calling swr_init")
         }
 
-        var format = makeASBD(outFmt: outFmt, outChannels: UInt32(outChannels), outSampleRate: Double(outSampleRate))
-
-        err = AudioQueueNewOutput(
-            &format,
-            fillAudioQueueBuffer,
-            Unmanaged.passUnretained(self).toOpaque(),
-            nil,
-            nil,
-            0,
-            &audioQueue)
-
-        if err < 0 {
-            throw NSError(code: .alocError_AudioQueue, message: internalErrorDescription, debug: "Error calling AudioQueueNewOutput")
+        guard let format = makeOutputFormat(outChannels: AVAudioChannelCount(outChannels), outSampleRate: Double(outSampleRate)) else {
+            throw NSError(code: .alocError_AudioQueue, message: internalErrorDescription, debug: "Error creating AVAudioFormat")
         }
+        outputFormat = format
 
         // Preload audio
         for i in 0 ..< NUM_AUDIO_BUFFERS {
-            var buffer: AudioQueueBufferRef?
-            err = AudioQueueAllocateBuffer(audioQueue!, UInt32(BUFFER_SIZE), &buffer)
-
-            if err != noErr || buffer == nil {
-                throw NSError(code: .alocError_AudioQueueBuffer, message: internalErrorDescription, debug: "Error calling AudioQueueAllocateBuffer")
-            }
-
             try decodeBuffer(backend: self, outBuffer: ringBuffer.buffers[i])
             ringBuffer.incWriteIndex()
-
-            audioQueueBuffers[i] = buffer
-            fillAudioQueueBuffer(userData: Unmanaged.passUnretained(self).toOpaque(), outAQ: audioQueue!, outBuffer: buffer!)
         }
 
         // Start ffmpeg decoder thread
@@ -546,79 +542,74 @@ fileprivate class Backend {
     /* ****************************************
      *
      * ****************************************/
-    private func makeASBD(outFmt: AVSampleFormat, outChannels: UInt32, outSampleRate: Double) -> AudioStreamBasicDescription {
-        var format = AudioStreamBasicDescription()
-        format.mSampleRate = outSampleRate
-        format.mFormatID = kAudioFormatLinearPCM
-
-        // sample type detection
-        switch outFmt {
-            case AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_FLTP:
-                format.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked
-                format.mBitsPerChannel = 32
-
-            case AV_SAMPLE_FMT_S16, AV_SAMPLE_FMT_S16P:
-                format.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked
-                format.mBitsPerChannel = 16
-
-            case AV_SAMPLE_FMT_S32, AV_SAMPLE_FMT_S32P:
-                format.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked
-                format.mBitsPerChannel = 32
-
-            case AV_SAMPLE_FMT_U8, AV_SAMPLE_FMT_U8P:
-                format.mFormatFlags = kAudioFormatFlagIsPacked
-                format.mBitsPerChannel = 8
-
-            default:
-                // std::cerr << "Unsupported sample format: " << av_get_sample_fmt_name(outFmt) << std::endl;
-                format.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked
-                format.mBitsPerChannel = 16
-        }
-
-        format.mChannelsPerFrame = outChannels
-        format.mFramesPerPacket = 1
-        format.mBytesPerFrame = (format.mBitsPerChannel / 8) * format.mChannelsPerFrame
-        format.mBytesPerPacket = format.mBytesPerFrame
-        format.mReserved = 0
-
-        return format
+    private func makeOutputFormat(outChannels: AVAudioChannelCount, outSampleRate: Double) -> AVAudioFormat? {
+        AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: outSampleRate, channels: outChannels, interleaved: false)
     }
 
     /* ****************************************
      *
      * ****************************************/
-    private func bufferDuration(format: AudioStreamBasicDescription) -> TimeInterval {
-        var bytesPerFrame = Int(format.mBytesPerFrame)
+    private func bufferDuration(format: AVAudioFormat) -> TimeInterval {
+        var bytesPerFrame = MemoryLayout<Float>.size * Int(format.channelCount)
         if bytesPerFrame == 0 {
             bytesPerFrame = 44100 * 2
         }
 
         let frames = Double(BUFFER_SIZE) / Double(bytesPerFrame)
-        return frames / format.mSampleRate
+        return frames / format.sampleRate
     }
 
     /* ****************************************
      *
      * ****************************************/
-    func startAudioQueue(deviceUID: String?) throws {
-        guard let audioQueue = audioQueue else { return }
+    func startAudioEngine(deviceUID: String?) throws {
+        guard let format = outputFormat else { return }
 
-        if let deviceUID = deviceUID {
-            let cfUID = deviceUID as CFString
-            try withUnsafePointer(to: cfUID) { ptr in
-                let rawPtr = UnsafeRawPointer(ptr)
-                let err = AudioQueueSetProperty(audioQueue, kAudioQueueProperty_CurrentDevice, rawPtr, UInt32(MemoryLayout<CFString?>.size))
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
 
-                if err != noErr {
-                    throw NSError(code: .setDeviceError, error: err, message: internalErrorDescription, debug: "Error setting audio device")
-                }
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+
+        if let deviceUID {
+            guard let device = AudioSytstem.device(byUID: deviceUID) else {
+                throw NSError(code: .setDeviceError, message: internalErrorDescription, debug: "Audio device not found for UID: \(deviceUID)")
+            }
+            guard let outputAudioUnit = engine.outputNode.audioUnit else {
+                throw NSError(code: .setDeviceError, message: internalErrorDescription, debug: "AVAudioEngine output audio unit is unavailable")
+            }
+
+            var deviceID = device.deviceID
+            let err = AudioUnitSetProperty(outputAudioUnit,
+                                           kAudioOutputUnitProperty_CurrentDevice,
+                                           kAudioUnitScope_Global,
+                                           0,
+                                           &deviceID,
+                                           UInt32(MemoryLayout<AudioDeviceID>.size))
+
+            if err != noErr {
+                throw NSError(code: .setDeviceError, error: err, message: internalErrorDescription, debug: "Error setting output device on AVAudioEngine")
             }
         }
 
-        let err = AudioQueueStart(audioQueue, nil)
-        if err != noErr {
-            throw NSError(code: .audioQueueStartError, error: err, message: internalErrorDescription, debug: "Error calling AudioQueueStart")
+        do {
+            try engine.start()
+        } catch {
+            throw NSError(code: .audioEngineStartError, message: internalErrorDescription, debug: "Error calling AVAudioEngine.start: \(error.localizedDescription)")
         }
+
+        player.play()
+
+        audioEngine = engine
+        audioPlayer = player
+        resetQueuedBuffers()
+
+        playbackThread = Thread { [weak self] in
+            self?.feedAudioPlayer()
+        }
+        playbackThread?.name = "AVAudioPlayback"
+        playbackThread?.qualityOfService = .userInitiated
+        playbackThread?.start()
     }
 
     /* ****************************************
@@ -634,12 +625,123 @@ fileprivate class Backend {
      *
      * ****************************************/
     func setVolume(_ volume: Float) {
-        guard let audioQueue = audioQueue else { return }
+        guard let player = audioPlayer else { return }
+        player.volume = volume
+    }
 
-        let err = AudioQueueSetParameter(audioQueue, kAudioQueueParam_Volume, volume)
-        if err != noErr {
-            setError(NSError(code: .setVolumeError, error: err, message: internalErrorDescription, debug: "Error calling AudioQueueSetParameter"))
+    /* ****************************************
+     *
+     * ****************************************/
+    private func feedAudioPlayer() {
+        guard let player = audioPlayer, let format = outputFormat else { return }
+        let maxQueuedBuffers = 12
+        let refillSleep = min(0.01, max(0.001, bufferDuration(format: format) / 4.0))
+
+        while !shouldInterrupt.value {
+            while queuedBuffers() < maxQueuedBuffers, !shouldInterrupt.value {
+                guard let buffer = dequeuePCMBuffer(format: format) else { break }
+                incrementQueuedBuffers()
+                player.scheduleBuffer(buffer, completionCallbackType: .dataConsumed) { [weak self] _ in
+                    self?.decrementQueuedBuffers()
+                }
+            }
+
+            if !player.isPlaying {
+                player.play()
+            }
+
+            Thread.sleep(forTimeInterval: refillSleep)
         }
+    }
+
+    /* ****************************************
+     *
+     * ****************************************/
+    private func queuedBuffers() -> Int {
+        playbackQueueLock.lock()
+        defer { playbackQueueLock.unlock() }
+        return scheduledBufferCount
+    }
+
+    /* ****************************************
+     *
+     * ****************************************/
+    private func incrementQueuedBuffers() {
+        playbackQueueLock.lock()
+        scheduledBufferCount += 1
+        playbackQueueLock.unlock()
+    }
+
+    /* ****************************************
+     *
+     * ****************************************/
+    private func decrementQueuedBuffers() {
+        playbackQueueLock.lock()
+        scheduledBufferCount = max(0, scheduledBufferCount - 1)
+        playbackQueueLock.unlock()
+    }
+
+    /* ****************************************
+     *
+     * ****************************************/
+    private func resetQueuedBuffers() {
+        playbackQueueLock.lock()
+        scheduledBufferCount = 0
+        playbackQueueLock.unlock()
+    }
+
+    /* ****************************************
+     *
+     * ****************************************/
+    private func dequeuePCMBuffer(format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        let channelCount = Int(format.channelCount)
+        let bytesPerSample = MemoryLayout<Float>.size
+        let sourceBytesPerFrame = bytesPerSample * channelCount
+        guard sourceBytesPerFrame > 0 else { return nil }
+
+        let data: [UInt8]
+        let byteCount: Int
+
+        if let index = ringBuffer.readIndex() {
+            let src = ringBuffer.buffers[index]
+            byteCount = src.audioDataByteSize
+            data = Array(src.audioData[0 ..< byteCount])
+            ringBuffer.incReadIndex()
+        } else {
+            byteCount = BUFFER_SIZE
+            data = [UInt8](repeating: 0, count: byteCount)
+        }
+
+        let availableFrames = byteCount / sourceBytesPerFrame
+        guard availableFrames > 0 else { return nil }
+
+        let frameCount = AVAudioFrameCount(availableFrames)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else { return nil }
+        buffer.frameLength = frameCount
+
+        let copyByteCount = availableFrames * sourceBytesPerFrame
+        data.withUnsafeBytes { srcRaw in
+            guard let srcBase = srcRaw.baseAddress else { return }
+
+            if format.isInterleaved {
+                guard let dst = buffer.mutableAudioBufferList.pointee.mBuffers.mData else { return }
+                memcpy(dst, srcBase, copyByteCount)
+                return
+            }
+
+            let srcFloats = srcBase.assumingMemoryBound(to: Float.self)
+            let samples = UnsafeBufferPointer(start: srcFloats, count: availableFrames * channelCount)
+
+            guard let channels = buffer.floatChannelData else { return }
+            for frame in 0 ..< availableFrames {
+                let base = frame * channelCount
+                for channel in 0 ..< channelCount {
+                    channels[channel][frame] = samples[base + channel]
+                }
+            }
+        }
+
+        return buffer
     }
 
     /* ****************************************
@@ -835,34 +937,6 @@ let interruptCallback: FFmpegInterruptCallback = { opaque in
     return backend.shouldInterrupt.value ? 1 : 0
 }
 
-// MARK: - AudioQueue callback
-
-fileprivate func fillAudioQueueBuffer(userData: UnsafeMutableRawPointer?, outAQ: AudioQueueRef, outBuffer: AudioQueueBufferRef) {
-    guard let userData = userData else { return }
-    let backend = Unmanaged<Backend>.fromOpaque(userData).takeUnretainedValue()
-
-    // print("Buffers: \(backend.ringBuffer.readyNum())")
-
-    guard let index = backend.ringBuffer.readIndex() else {
-        let silent = Array(repeating: UInt8(0), count: Int(BUFFER_SIZE))
-        let dest = outBuffer.pointee.mAudioData
-
-        outBuffer.pointee.mAudioDataByteSize = UInt32(silent.count)
-        memcpy(dest, silent, silent.count)
-        AudioQueueEnqueueBuffer(outAQ, outBuffer, 0, nil)
-        // backend.ringBuffer.debug("@@@ Buffer is empty")
-        return
-    }
-
-    let src = backend.ringBuffer.buffers[index]
-    let dest = outBuffer.pointee.mAudioData
-
-    outBuffer.pointee.mAudioDataByteSize = UInt32(src.audioDataByteSize)
-    memcpy(dest, src.audioData, src.audioDataByteSize)
-    AudioQueueEnqueueBuffer(outAQ, outBuffer, 0, nil)
-    backend.ringBuffer.incReadIndex()
-}
-
 // MARK: -  NSError
 
 extension NSError {
@@ -999,24 +1073,3 @@ fileprivate func hexDump(_ data: [UInt8], bytesPerLine: Int = 32) {
 /* ****************************************
  *
  * ****************************************/
-fileprivate func hexDump(_ buffer: AudioQueueBufferRef, bytesPerLine: Int = 32) {
-    let size = Int(buffer.pointee.mAudioDataByteSize)
-    guard size > 0 else {
-        print("(empty AudioQueue buffer)")
-        return
-    }
-
-    let ptr = buffer.pointee.mAudioData.assumingMemoryBound(to: UInt8.self)
-
-    for i in stride(from: 0, to: size, by: bytesPerLine) {
-        let lineSize = min(bytesPerLine, size - i)
-        var hexPart = ""
-
-        for j in 0 ..< lineSize {
-            let byte = ptr[i + j]
-            hexPart += String(format: "%02X ", byte)
-        }
-
-        print(String(format: "%04X: %@", i, hexPart))
-    }
-}
