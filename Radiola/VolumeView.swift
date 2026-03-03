@@ -6,12 +6,14 @@
 //
 
 import Cocoa
+import AVKit
 
-class VolumeView: NSView {
+class VolumeView: NSView, AVRoutePickerViewDelegate {
     var muteButton: NSButton?
     var downButton = ImageButton(systemSymbolName: "speaker.wave.1.fill", accessibilityDescription: "Decrease the volume")
     var upButton = ImageButton(systemSymbolName: "speaker.wave.3.fill", accessibilityDescription: "Increase the volume")
     var slider = ScrollableSlider()
+    private let airplayButton = AVRoutePickerView(frame: .zero)
 
     /* ****************************************
      *
@@ -27,6 +29,7 @@ class VolumeView: NSView {
         addSubview(downButton)
         addSubview(slider)
         addSubview(upButton)
+        addSubview(airplayButton)
 
         slider.controlSize = .small
 
@@ -63,7 +66,15 @@ class VolumeView: NSView {
         upButton.widthAnchor.constraint(equalToConstant: 16).isActive = true
         upButton.heightAnchor.constraint(equalToConstant: 16).isActive = true
         upButton.leadingAnchor.constraint(equalToSystemSpacingAfter: slider.trailingAnchor, multiplier: 1).isActive = true
-        trailingAnchor.constraint(equalToSystemSpacingAfter: upButton.trailingAnchor, multiplier: 1).isActive = true
+        
+        airplayButton.translatesAutoresizingMaskIntoConstraints = false
+        airplayButton.delegate = self
+        airplayButton.centerYAnchor.constraint(equalTo: upButton.centerYAnchor).isActive = true
+        airplayButton.widthAnchor.constraint(equalToConstant: 16).isActive = true
+        airplayButton.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        airplayButton.leadingAnchor.constraint(equalToSystemSpacingAfter: upButton.trailingAnchor, multiplier: 1).isActive = true
+
+        trailingAnchor.constraint(equalToSystemSpacingAfter: airplayButton.trailingAnchor, multiplier: 1).isActive = true
 
         slider.minValue = 0
         slider.maxValue = 1
@@ -149,5 +160,12 @@ class VolumeView: NSView {
             muteButton?.state = .off
             muteButton?.toolTip = NSLocalizedString("Mute", comment: "Mute button tooltip")
         }
+    }
+
+    /* ****************************************
+     *
+     * ****************************************/
+    func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+        player.routeChanged()
     }
 }

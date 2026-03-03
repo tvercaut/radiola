@@ -360,6 +360,9 @@
         }
       }
     },
+    "AirPlay" : {
+      "comment" : "Status bar menu item"
+    },
     "Are you sure you want to continue?" : {
       "comment" : "Merger dialog message",
       "localizations" : {

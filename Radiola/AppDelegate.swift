@@ -19,7 +19,6 @@ extension KeyboardShortcuts.Name {
 class AppDelegate: NSObject, NSApplicationDelegate {
     private let oplDirectoryName = "com.github.SokoloffA.Radiola/"
     private let oplFileName = "bookmarks.opml"
-    private let audioSytstem = AudioSytstem()
     private let mediaKeys = MediaKeysController()
     private let mainMenuDelegate = MainMenuDelegate()
 

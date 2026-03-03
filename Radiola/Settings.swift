@@ -15,7 +15,6 @@ class Settings {
     private let volumeIsMutedKey = "Muted"
     private let showVolumeInMenuKey = "ShowVolumeInMenu"
     private let favoritesMenuTypeKey = "FavoritesMenuType"
-    private let audioDeviceKey = "AudioDevice"
     private let playLastStationKey = "playLastStation"
     private let mediaKeysKey = "MediaKeys"
     private let mediaPrevNextKeyActionKey = "MediaPrevNextAction"
@@ -110,14 +109,6 @@ class Settings {
                 case .submenu: data.set("submenu", forKey: favoritesMenuTypeKey)
             }
         }
-    }
-
-    /* ****************************************
-     *
-     * ****************************************/
-    var audioDevice: String? {
-        get { data.string(forKey: audioDeviceKey) }
-        set { data.set(newValue, forKey: audioDeviceKey) }
     }
 
     /* ****************************************
