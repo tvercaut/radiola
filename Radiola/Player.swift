@@ -36,6 +36,8 @@ class Player: NSObject {
     private var metaWatch: AnyCancellable?
     private var timer: Timer?
     private let connectDelay = 20.0
+    private let routeRestartDelay = 1.2
+    private var routeRestartWorkItem: DispatchWorkItem?
 
     /* ****************************************
      *
@@ -64,22 +66,9 @@ class Player: NSObject {
 
         super.init()
 
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(onAudioDevicesListChanged),
-            name: Notification.Name.AudioDeviceChanged,
-            object: nil)
-
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(onSettingsChanged),
-            name: Notification.Name.SettingsChanged,
-            object: nil)
-
         stateWatch = player.$state.receive(on: RunLoop.main).sink { self.stateChenged($0) }
         metaWatch = player.$nowPlaing.receive(on: RunLoop.main).sink { self.metadataChanged($0) }
 
-        AudioSytstem.debugAudioDevices(prefix: "[Player]")
     }
 
     /* ****************************************
@@ -111,9 +100,7 @@ class Player: NSObject {
         player.volume = self.volume
         player.isMuted = self.isMuted
 
-        let audioDeviceUID = AudioSytstem.device(byUID: settings.audioDevice)?.UID
-        player.play(url: url, audioDeviceUID: audioDeviceUID)
-        AudioSytstem.debugAudioDevices(prefix: "[Player]")
+        player.play(url: url)
 
         settings.lastStationUrl = station.url
 
@@ -138,6 +125,8 @@ class Player: NSObject {
      *
      * ****************************************/
     @objc func stop() {
+        routeRestartWorkItem?.cancel()
+        routeRestartWorkItem = nil
         player.stop()
     }
 
@@ -247,70 +236,6 @@ class Player: NSObject {
     /* ****************************************
      *
      * ****************************************/
-    @objc private func onSettingsChanged() {
-        let uid = player.audioDeviceUID
-        if settings.audioDevice != uid {
-            debug("[Player] The current audio device has changed")
-            debug("[Player]  - Config device UID:        \(settings.audioDevice ?? "nil")")
-            debug("[Player]  - Player audio device UID:  \(player.audioDeviceUID ?? "nil")")
-            debug("[Player]  - System default device ID: \(AudioSytstem.defaultOutputDeviceID().map(String.init) ?? "ERROR")")
-
-            if !isPlaying {
-                debug("[Player] Do nothing because the player is not playing")
-                return
-            }
-
-            debug("[Player] The current audio device has been changed. Restart player with new audio device \(settings.audioDevice ?? "nil").")
-            stop()
-            play()
-        }
-    }
-
-    /* ****************************************
-     *
-     * ****************************************/
-    @objc private func onAudioDevicesListChanged() {
-        debug("[Player] The list of audio devices has changed")
-        debug("[Player]  - Config device UID:        \(settings.audioDevice ?? "nil")")
-        debug("[Player]  - Player audio device UID:  \(player.audioDeviceUID ?? "nil")")
-        debug("[Player]  - System default device ID: \(AudioSytstem.defaultOutputDeviceID().map(String.init) ?? "ERROR")")
-
-        if !isPlaying {
-            return
-        }
-
-        if let d = AudioSytstem.device(byUID: settings.audioDevice) {
-            if player.audioDeviceUID != d.UID {
-                debug("Switch to preferred audio device. From \(player.audioDeviceUID ?? "nil"), to \(d.UID)")
-                stop()
-                play()
-                return
-            }
-
-            debug("The preferred audio device is still connected")
-            return
-        }
-
-        // nil is the system default device and is always present.
-        let currentUID = player.audioDeviceUID
-        if currentUID == nil {
-            return
-        }
-
-        let d = AudioSytstem.device(byUID: currentUID)
-        if d != nil {
-            debug("The current audio device is still connected")
-            return
-        }
-
-        debug("The current audio device has been deleted. Restart player with system default device")
-        stop()
-        play()
-    }
-
-    /* ****************************************
-     *
-     * ****************************************/
     static func mouseWheelToVolume(delta: CGFloat) -> Float {
         let res = pow(abs(Float(delta) * 0.001), 1 / 2)
         return delta > 0 ? res : -res
@@ -335,6 +260,23 @@ class Player: NSObject {
      * ****************************************/
     func decVolume() {
         volume -= 0.05
+    }
+
+    /* ****************************************
+     *
+     * ****************************************/
+    func routeChanged() {
+        guard isPlaying else { return }
+        
+        routeRestartWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            guard self.isPlaying else { return }
+            self.stop()
+            self.play()
+        }
+        routeRestartWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + routeRestartDelay, execute: workItem)
     }
 
     /* ****************************************

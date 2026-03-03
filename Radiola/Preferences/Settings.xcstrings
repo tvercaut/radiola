@@ -148,6 +148,7 @@
     },
     "Audio" : {
       "comment" : "Settings tab title",
+      "extractionState" : "stale",
       "localizations" : {
         "ru" : {
           "stringUnit" : {
@@ -341,6 +342,7 @@
     },
     "Device:" : {
       "comment" : "Settings label",
+      "extractionState" : "stale",
       "localizations" : {
         "de" : {
           "stringUnit" : {

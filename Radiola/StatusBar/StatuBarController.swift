@@ -6,11 +6,152 @@
 //
 
 import Cocoa
+import AVKit
+
+private final class AirPlayMenuItemView: NSView {
+    private let picker: AVRoutePickerView
+    private let iconView: NSImageView
+    private let label: NSTextField
+    private let preferredWidth: CGFloat = 220
+    private let rowHeight: CGFloat = 22
+    private var iconLeadingConstraint: NSLayoutConstraint!
+    private var iconWidthConstraint: NSLayoutConstraint!
+    private var iconHeightConstraint: NSLayoutConstraint!
+    private var labelLeadingConstraint: NSLayoutConstraint!
+
+    init(picker: AVRoutePickerView) {
+        self.picker = picker
+        self.iconView = NSImageView()
+        self.label = NSTextField(labelWithString: NSLocalizedString("AirPlay", comment: "Status bar menu item"))
+        super.init(frame: NSRect(x: 0, y: 0, width: preferredWidth, height: rowHeight))
+        translatesAutoresizingMaskIntoConstraints = false
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.image = NSImage(systemSymbolName: "airplayaudio", accessibilityDescription: NSLocalizedString("AirPlay", comment: "Status bar menu item"))
+        iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: NSFont.menuFont(ofSize: 0).pointSize, weight: .regular)
+
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = NSFont.menuFont(ofSize: 0)
+
+        picker.translatesAutoresizingMaskIntoConstraints = false
+        // Keep picker alive for anchoring/click routing, but render it effectively invisible.
+        picker.alphaValue = 0.001
+
+        addSubview(iconView)
+        addSubview(picker)
+        addSubview(label)
+
+        iconLeadingConstraint = iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14)
+        iconWidthConstraint = iconView.widthAnchor.constraint(equalToConstant: 16)
+        iconHeightConstraint = iconView.heightAnchor.constraint(equalToConstant: 16)
+        labelLeadingConstraint = label.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 6)
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: preferredWidth),
+            heightAnchor.constraint(equalToConstant: rowHeight),
+
+            iconLeadingConstraint,
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconWidthConstraint,
+            iconHeightConstraint,
+
+            picker.centerXAnchor.constraint(equalTo: iconView.centerXAnchor),
+            picker.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
+            picker.widthAnchor.constraint(equalTo: iconView.widthAnchor),
+            picker.heightAnchor.constraint(equalTo: iconView.heightAnchor),
+
+            labelLeadingConstraint,
+            label.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -0.5),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -6),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyNativeMenuMetrics()
+        refreshHighlight()
+    }
+
+    override func layout() {
+        super.layout()
+        applyNativeMenuMetrics()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isHighlighted = enclosingMenuItem?.isHighlighted ?? false
+        if isHighlighted {
+            NSColor.selectedContentBackgroundColor.setFill()
+            dirtyRect.fill()
+        } else {
+            NSColor.clear.setFill()
+            dirtyRect.fill()
+        }
+        super.draw(dirtyRect)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        presentPicker()
+    }
+
+    func presentPicker() {
+        routePickerButton(in: picker)?.performClick(nil)
+    }
+
+    private func routePickerButton(in view: NSView) -> NSButton? {
+        if let button = view as? NSButton {
+            return button
+        }
+        for subview in view.subviews {
+            if let button = routePickerButton(in: subview) {
+                return button
+            }
+        }
+        return nil
+    }
+
+    func refreshHighlight() {
+        let isHighlighted = enclosingMenuItem?.isHighlighted ?? false
+        label.textColor = isHighlighted ? .selectedMenuItemTextColor : .labelColor
+        iconView.contentTintColor = isHighlighted ? .selectedMenuItemTextColor : .labelColor
+        needsDisplay = true
+    }
+
+    private func applyNativeMenuMetrics() {
+        guard let menuItem = enclosingMenuItem else { return }
+
+        let cell = NSMenuItemCell(textCell: menuItem.title)
+        cell.menuItem = menuItem
+        cell.image = menuItem.image
+        cell.calcSize()
+
+        let probeBounds = NSRect(x: 0, y: 0, width: max(bounds.width, preferredWidth), height: rowHeight)
+        let imageRect = cell.imageRect(forBounds: probeBounds)
+        let titleRect = cell.titleRect(forBounds: probeBounds)
+
+        if imageRect.width > 0, imageRect.height > 0 {
+            // NSMenuItemCell metrics include state/checkmark space. In custom item views,
+            // compensating by roughly half that width matches native icon alignment best.
+            let adjustedLeading = max(0, imageRect.minX - (cell.stateImageWidth * 0.5))
+            iconLeadingConstraint.constant = round(adjustedLeading)
+            iconWidthConstraint.constant = round(imageRect.width)
+            iconHeightConstraint.constant = round(imageRect.height)
+        }
+
+        let measuredGap = round(titleRect.minX - imageRect.maxX)
+        if measuredGap > 0 {
+            labelLeadingConstraint.constant = measuredGap
+        }
+    }
+}
 
 /* ****************************************
  *
  * ****************************************/
-class StatusBarController: NSObject, NSMenuDelegate {
+class StatusBarController: NSObject, NSMenuDelegate, AVRoutePickerViewDelegate {
     private let appState = AppState.shared
     let menuItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menuPrefix = "  "
@@ -19,6 +160,7 @@ class StatusBarController: NSObject, NSMenuDelegate {
 
     private var middleMouseMonitor: Any?
     private var scrollWheelMonitor: Any?
+    private weak var airPlayMenuItem: NSMenuItem?
 
     /* ****************************************
      *
@@ -54,6 +196,7 @@ class StatusBarController: NSObject, NSMenuDelegate {
         menuItem.button?.target = self
         menuItem.button?.action = #selector(leftRightMouseAction)
         menuItem.button?.imagePosition = .imageRight
+
         middleMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .otherMouseUp], handler: middleMouseDown)
         scrollWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel], handler: scrollWheel)
 
@@ -222,6 +365,8 @@ class StatusBarController: NSObject, NSMenuDelegate {
             action: #selector(AppDelegate.showPreferences(_:)),
             keyEquivalent: ","))
 
+        menu.addItem(makeAirPlayMenuItem())
+
         menu.addItem(NSMenuItem(
             title: NSLocalizedString("Quit", comment: "Status bar menu item"),
             action: #selector(NSApplication.terminate(_:)),
@@ -229,6 +374,43 @@ class StatusBarController: NSObject, NSMenuDelegate {
 
         menu.delegate = self
         return menu
+    }
+
+    /* ****************************************
+     *
+     * ****************************************/
+    private func makeAirPlayMenuItem() -> NSMenuItem {
+        let picker = AVRoutePickerView(frame: .zero)
+        picker.delegate = self
+
+        let item = NSMenuItem(title: NSLocalizedString("AirPlay", comment: "Status bar menu item"),
+                              action: #selector(showAirPlayPickerMenuItem(_:)),
+                              keyEquivalent: "")
+        item.image = NSImage(systemSymbolName: "airplayaudio",
+                             accessibilityDescription: NSLocalizedString("AirPlay", comment: "Status bar menu item"))
+        item.target = self
+        item.isEnabled = true
+
+        let itemView = AirPlayMenuItemView(picker: picker)
+        item.view = itemView
+        airPlayMenuItem = item
+        return item
+    }
+
+    /* ****************************************
+     *
+     * ****************************************/
+    @objc private func showAirPlayPickerMenuItem(_ sender: NSMenuItem) {
+        guard let itemView = sender.view as? AirPlayMenuItemView else { return }
+        itemView.presentPicker()
+    }
+
+    /* ****************************************
+     *
+     * ****************************************/
+    func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+        // Ask the player to re-sync renderer timing after any route transition.
+        player.routeChanged()
     }
 
     /* ****************************************
@@ -327,6 +509,12 @@ class StatusBarController: NSObject, NSMenuDelegate {
     /* ****************************************
      *
      * ****************************************/
+    func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+        for menuItem in menu.items {
+            (menuItem.view as? AirPlayMenuItemView)?.refreshHighlight()
+        }
+    }
+
     @objc func playerStatusChanged() {
         icon.playerStatus = player.status
         updateTexts()

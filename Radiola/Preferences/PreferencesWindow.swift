@@ -30,12 +30,6 @@ class PreferencesWindow: NSWindowController, NSTabViewDelegate {
         viewController.addTabViewItem(tab)
         tab.viewController?.title = tab.label
 
-        tab = NSTabViewItem(viewController: AudioPage())
-        tab.label = tab.viewController?.title ?? ""
-        tab.image = NSImage(systemSymbolName: "hifispeaker.2", accessibilityDescription: "")
-        viewController.addTabViewItem(tab)
-        tab.viewController?.title = tab.label
-
         tab = NSTabViewItem(viewController: AdvancedPage())
         tab.label = tab.viewController?.title ?? ""
         tab.image = NSImage(systemSymbolName: NSImage.Name("gearshape.2"), accessibilityDescription: "Advanced page")
